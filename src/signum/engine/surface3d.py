@@ -60,6 +60,17 @@ _COLORSCALES = {
 }
 
 
+def _nice(lo: float, hi: float):
+    """Round a range outward to tidy numbers, so the end ticks do not print as
+    a second, near-duplicate label next to a rounded one (0.42 vs 0.421237)."""
+    import math
+    span = hi - lo
+    if not span > 0:
+        return lo, hi + 1.0
+    step = 10 ** (math.floor(math.log10(span)) - 1)
+    return math.floor(lo / step) * step, math.ceil(hi / step) * step
+
+
 class Surface3D:
     """Experimental rotatable 3-D surface (echarts-gl), themed via signum THEMES."""
 
@@ -82,6 +93,57 @@ class Surface3D:
         self._auto_rotate = bool(auto_rotate)
         self._logo = logo
         self._panels: List[dict] = []
+        self._anim: Optional[dict] = None
+
+    # ── Animation ──────────────────────────────────────────────────────────
+
+    def animate(
+        self,
+        duration: float = 8.0,
+        tail: float = 0.2,
+        loop: bool = False,
+        rotate: bool = False,
+        autoplay: bool = True,
+        fps: int = 30,
+        scrubber: bool = False,
+        axis_labels: bool = False,
+    ) -> "Surface3D":
+        """Draw the surface progressively along x, like a time-lapse.
+
+        The mesh grows from the first x column to the last with the newest
+        edge glowing; the most recent ``tail`` fraction of the surface is drawn
+        fully opaque while the older part sits back, translucent.  A small
+        play / pause / replay control and a scrubber sit bottom-left.  Axis
+        ranges are fixed up front, so the box does not jump as data arrives.
+
+        To sweep along the other axis, pass the transposed grid.
+
+        Parameters
+        ----------
+        duration : seconds for one full sweep.
+        tail : fraction of x (0-1) kept bright behind the leading edge.
+        loop : restart after a short hold at the end.
+        rotate : slowly orbit the camera while playing (drag to take over).
+        autoplay : start on load; otherwise show the finished surface and wait.
+        fps : cap on redraws per second (re-meshing is the expensive part).
+        axis_labels : keep the tick numbers on the axes while playing.  Off by
+            default: WebGL re-lays the tick labels out on every re-mesh and they
+            visibly jitter, so they are hidden during playback and come back
+            when it pauses or finishes (axis names stay).
+        scrubber : also show the full-length progress slider next to the play
+            button (hidden by default - just the button remains).
+        """
+        self._anim = {
+            "duration": max(0.5, float(duration)),
+            "tail": min(1.0, max(0.02, float(tail))),
+            "loop": bool(loop),
+            "rotate": bool(rotate),
+            "autoplay": bool(autoplay),
+            "fps": max(5, min(60, int(fps))),
+            "scrubber": bool(scrubber),
+            "axis_labels": bool(axis_labels),
+        }
+        return self
 
     # ── Panel ──────────────────────────────────────────────────────────────
 
@@ -168,6 +230,10 @@ class Surface3D:
             "name": name or f"Surface {len(self._panels) + 1}",
             "data": data,
             "data_shape": [nx, ny],           # explicit grid dims -> no auto-detect striping
+            "xr": [float(np.nanmin(xa)), float(np.nanmax(xa))],
+            "yr": [float(np.nanmin(ya)), float(np.nanmax(ya))],
+            "nx": nx,
+            "ny": ny,
             "zmin": round(zmin, 6),
             "zmax": round(zmax, 6),
             "x_label": x_label,
@@ -218,8 +284,10 @@ class Surface3D:
                   .get("horzLines", {}).get("color") or self._rgba(text, 0.12))
         axis_c = self._rgba(text, 0.55) or text
 
-        def axis3d(default_name, label):
-            return {
+        anim = self._anim
+
+        def axis3d(default_name, label, rng=None):
+            ax = {
                 "type": "value",
                 "name": label or default_name,
                 "nameTextStyle": {"color": text, "fontFamily": font},
@@ -227,6 +295,12 @@ class Surface3D:
                 "axisLabel": {"color": axis_c, "fontFamily": font},
                 "splitLine": {"lineStyle": {"color": grid_c}},
             }
+            if rng is not None:                      # fixed box while animating
+                ax["min"], ax["max"] = _nice(*rng)
+                if anim["autoplay"] and not anim["axis_labels"]:
+                    ax["axisLabel"] = dict(ax["axisLabel"], show=False)
+                    ax["name"] = ""
+            return ax
 
         # Overlay mode when >1 surface, or any surface asked for a flat colour:
         # colour each surface by a flat itemStyle (so they read apart) and drop the
@@ -253,13 +327,17 @@ class Surface3D:
         opt = {
             "backgroundColor": bg,
             "tooltip": {"formatter": "__TTFMT__"},
-            "xAxis3D": axis3d("x", p0["x_label"]),
-            "yAxis3D": axis3d("y", p0["y_label"]),
-            "zAxis3D": axis3d("z", p0["z_label"]),
+            "xAxis3D": axis3d("x", p0["x_label"],
+                              [min(q["xr"][0] for q in panels), max(q["xr"][1] for q in panels)] if anim else None),
+            "yAxis3D": axis3d("y", p0["y_label"],
+                              [min(q["yr"][0] for q in panels), max(q["yr"][1] for q in panels)] if anim else None),
+            "zAxis3D": axis3d("z", p0["z_label"],
+                              [min(q["zmin"] for q in panels), max(q["zmax"] for q in panels)] if anim else None),
             "grid3D": {
                 "axisLine": {"lineStyle": {"color": axis_c}},
                 "splitLine": {"lineStyle": {"color": grid_c}},
-                "viewControl": {"autoRotate": self._auto_rotate},
+                "temporalSuperSampling": {"enable": False} if anim else {"enable": "auto"},
+                "viewControl": ({"autoRotate": self._auto_rotate, "alpha": 22, "beta": 40, "distance": 215} if anim else {"autoRotate": self._auto_rotate}),
             },
             "series": series,
         }
@@ -270,12 +348,42 @@ class Surface3D:
             }
         else:
             opt["visualMap"] = {
-                "show": True, "dimension": 2,
+                "show": True, "dimension": 2, "precision": 3,
                 "min": p0["zmin"], "max": p0["zmax"],
                 "inRange": {"color": p0["colors"]},
                 "textStyle": {"color": text, "fontFamily": font},
                 "right": 12, "top": "center", "calculable": True,
             }
+        anim_js = ""
+        controls_html = ""
+        if anim:
+            tmpl, meta = [], []
+            for pp, base in zip(panels, series):
+                b = {k: v for k, v in base.items() if k != "data"}
+                final_op = (b.get("itemStyle") or {}).get("opacity", 1.0)
+                tmpl.append(b)
+                meta.append({"nx": pp["nx"], "ny": pp["ny"], "data": pp["data"],
+                             "op": final_op, "name": pp["name"]})
+            opt["series"] = []
+            opt["animation"] = False       # tweening every re-mesh is what made the axes shiver
+            ink = self._rgba(text, 0.95) or text
+            anim_cfg = dict(anim, tmpl=tmpl, panels=meta, ink=ink,
+                            names=[p0["x_label"] or "x", p0["y_label"] or "y", p0["z_label"] or "z"])
+            anim_js = "var ANIM=" + json.dumps(anim_cfg, separators=(",", ":")) + ";"
+            btn = (f"background:none;color:{ink};border:none;width:18px;height:18px;cursor:pointer;"
+                   f"font:9px sans-serif;line-height:18px;padding:0;opacity:0.4;transition:opacity .15s")
+            nm = anim_cfg["names"]
+            cap_html = (f'<div id="cap" style="position:absolute;top:34px;left:16px;z-index:5;color:{self._rgba(text, 0.5)};'
+                        f'font:11px {font};pointer-events:none;display:none">'
+                        f'x: {_html.escape(nm[0])} &nbsp;·&nbsp; y: {_html.escape(nm[1])} &nbsp;·&nbsp; z: {_html.escape(nm[2])}</div>')
+            controls_html = cap_html + (
+                f'<div id="ctl" style="position:absolute;left:12px;bottom:4px;z-index:7;display:flex;'
+                f'align-items:center;gap:8px;width:min(340px,60%);height:18px">'
+                f'<button id="pp" style="{btn}" title="Play / pause" '
+                f'onmouseover="this.style.opacity=0.9" onmouseout="this.style.opacity=0.4">&#10074;&#10074;</button>'
+                + (f'<input id="sc" type="range" min="0" max="1000" value="0" style="flex:1;accent-color:{ink}">'
+                   if anim["scrubber"] else '')
+                + '</div>')
         opt_json = json.dumps(opt, separators=(",", ":"))
         # Labelled hover formatter — echarts formatter is a JS function, so it
         # can't live in the JSON; splice it in by token.
@@ -300,8 +408,8 @@ class Surface3D:
         if self._logo:
             _inv = "" if self._is_dark() else "filter:invert(1);"
             logo_html = (
-                f'<img src="data:image/svg+xml;base64,{_LOGO_B64}" width="30" height="30" '
-                f'alt="Signum" style="position:fixed;right:12px;bottom:8px;opacity:0.75;'
+                f'<img src="data:image/svg+xml;base64,{_LOGO_B64}" width="18" height="18" '
+                f'alt="Signum" style="position:fixed;right:12px;bottom:8px;opacity:0.4;'
                 f'pointer-events:none;z-index:6;{_inv}">'
             )
 
@@ -311,7 +419,7 @@ class Surface3D:
 *{{margin:0;padding:0;box-sizing:border-box}}
 html,body{{width:100%;height:100%;overflow:hidden;background:{bg};font-family:{font};border-radius:12px}}
 #c{{width:100%;height:100%}}
-</style></head><body>{title_html}{logo_html}<div id="c"></div>
+</style></head><body>{title_html}{logo_html}{controls_html}<div id="c"></div>
 <script>
 (function(){{
   var el=document.getElementById('c');
@@ -320,7 +428,81 @@ html,body{{width:100%;height:100%;overflow:hidden;background:{bg};font-family:{f
     return;
   }}
   var chart=echarts.init(el,null,{{renderer:'canvas'}});
-  chart.setOption({opt_json});
+  var OPT={opt_json};
+  {anim_js}
+  if(typeof ANIM==='undefined'){{ chart.setOption(OPT); }}
+  else {{
+    var glow=ANIM.ink, FW=ANIM.panels.length;
+    function seriesFor(p){{
+      var out=[], done=p>=1;
+      ANIM.panels.forEach(function(pn,idx){{
+        var nx=pn.nx, ny=pn.ny, d=pn.data;
+        // Constant topology: every frame is the full nx*ny grid, unrevealed cells are
+        // holes (z=null).  Re-meshing a different-sized grid each frame is what made
+        // the scene re-lay itself out (and the tick labels jump); same-shape updates
+        // only move heights.
+        var pos=Math.max(1,p*(nx-1)), k=Math.min(nx-1,Math.floor(pos)), f=pos-k;
+        var part=(k<nx-1&&f>0), L=part?k+1:k;
+        function cell(c,j){{
+          var q=d[c*ny+j];
+          if(c<=k) return q;
+          if(c===k+1&&part){{ var a=d[k*ny+j]; return [q[0],q[1],(a[2]==null||q[2]==null)?null:a[2]+(q[2]-a[2])*f]; }}
+          return [q[0],q[1],null];
+        }}
+        var tc=Math.max(2,Math.round(ANIM.tail*nx)), st=Math.max(0,L+1-tc);
+        var full=[], tarr=[], barr=[], front=[];
+        for(var c=0;c<nx;c++)for(var j=0;j<ny;j++){{
+          var q=cell(c,j), hole=[q[0],q[1],null];
+          full.push(q);
+          barr.push(done||c<=st?q:hole);
+          tarr.push(!done&&c>=st&&c<=L?q:hole);
+          if(c===L&&q[2]!=null) front.push(q);
+        }}
+        var t=ANIM.tmpl[idx];
+        var baseOp=done?pn.op:pn.op*0.6;
+        var is=(t.itemStyle||{{}});
+        var b=JSON.parse(JSON.stringify(t)); b.id='b'+idx; b.data=barr; b.dataShape=[nx,ny];
+        b.itemStyle=Object.assign({{}},is,{{opacity:baseOp}});
+        var tl=JSON.parse(JSON.stringify(t)); tl.id='t'+idx; tl.name=pn.name+' (recent)';
+        tl.data=tarr; tl.dataShape=[nx,ny]; tl.silent=true;
+        tl.itemStyle=Object.assign({{}},is,{{opacity:Math.max(pn.op,0.95)}});
+        out.push(b,tl);
+        out.push({{type:'line3D',id:'g'+idx,name:'glow'+idx,silent:true,data:front,
+                  lineStyle:{{width:7,color:glow,opacity:done?0:0.10}}}});
+        out.push({{type:'line3D',id:'f'+idx,name:'front'+idx,silent:true,data:front,
+                  lineStyle:{{width:2,color:glow,opacity:done?0:0.6}}}});
+      }});
+      return out;
+    }}
+    var p=ANIM.autoplay?0:1, playing=ANIM.autoplay, last=0, hold=0;
+    var btn=document.getElementById('pp'), sc=document.getElementById('sc'), cap=document.getElementById('cap');
+    OPT.series=seriesFor(p);
+    chart.setOption(OPT);
+    function spin(on){{
+      var sh=!(on&&!ANIM.axis_labels), N=ANIM.names;
+      chart.setOption({{xAxis3D:{{name:sh?N[0]:'',axisLabel:{{show:sh}}}},yAxis3D:{{name:sh?N[1]:'',axisLabel:{{show:sh}}}},zAxis3D:{{name:sh?N[2]:'',axisLabel:{{show:sh}}}}}});
+      if(cap) cap.style.display=sh?'none':'block';
+      chart.setOption({{grid3D:{{temporalSuperSampling:{{enable:!on}},viewControl:{{autoRotate:!!(on&&ANIM.rotate),autoRotateSpeed:4}}}}}}); }}
+    function draw(){{ chart.setOption({{series:seriesFor(p)}}); if(sc) sc.value=Math.round(p*1000); }}
+    function setPlaying(v){{ playing=v; btn.innerHTML=v?'&#10074;&#10074;':(p>=1?'&#8635;':'&#9654;'); spin(v); last=0; }}
+    btn.onclick=function(){{ if(!playing&&p>=1) p=0; setPlaying(!playing); draw(); }};
+    if(sc) sc.oninput=function(){{ p=sc.value/1000; setPlaying(false); draw(); }};
+    var minDt=1000/ANIM.fps;
+    function tick(ts){{
+      if(playing){{
+        if(!last) last=ts;
+        var dt=ts-last;
+        if(hold>0){{ hold-=dt; last=ts; if(hold<=0){{ p=0; draw(); }} }}
+        else if(dt>=minDt){{
+          last=ts; p=Math.min(1,p+dt/1000/ANIM.duration); draw();
+          if(p>=1){{ if(ANIM.loop) hold=1400; else setPlaying(false); }}
+        }}
+      }}
+      requestAnimationFrame(tick);
+    }}
+    setPlaying(playing);
+    requestAnimationFrame(tick);
+  }}
   window.addEventListener('resize',function(){{chart.resize();}});
 }})();
 </script></body></html>"""

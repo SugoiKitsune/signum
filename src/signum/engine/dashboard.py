@@ -1077,7 +1077,7 @@ class Dashboard:
             _glass_close = "</div>"
 
         _logo = (f'<img id="signum-logo" src="data:image/svg+xml;base64,{_LOGO_B64}" '
-                 f'width="30" height="30" alt="Signum">') if self._logo else ''
+                 f'width="18" height="18" alt="Signum">') if self._logo else ''
 
         # Active-pane horizontal crosshair color (restored on the hovered pane).
         _ch_color = (self._theme.get("chart", {}).get("crosshair", {})
@@ -1088,7 +1088,7 @@ class Dashboard:
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <script>{lc_js}</script>
 <style>*{{margin:0;padding:0;box-sizing:border-box}}body{{{bg_css}overflow-y:auto;overflow-x:hidden;position:relative;border-radius:12px;padding-bottom:36px}}
-#signum-logo{{position:absolute;right:12px;bottom:6px;z-index:5;opacity:0.7;pointer-events:none;{_logo_invert}}}</style>
+#signum-logo{{position:absolute;right:12px;bottom:6px;z-index:5;opacity:0.4;pointer-events:none;{_logo_invert}}}</style>
 </head><body>{bg_svg}{_glass_open}{divs_html}{_ys_html if kmb_chart_vars else ''}{_glass_close}{_logo}
 <script>
     const charts = [];

@@ -631,6 +631,10 @@ class StatChart:
             rec["plabels"] = [str(x) for x in f["labels"]] if f.get("labels") else None
             rec["pcolors"] = [str(x) for x in f["colors"]] if f.get("colors") else None
             rec["psizes"] = self._num_list(f["sizes"]) if f.get("sizes") is not None else None
+            rec["title"] = str(f["title"]) if f.get("title") else None
+            rec["extras"] = [{"y": self._num_list(e["y"]), "name": str(e.get("name", "")), "color": str(e.get("color", "#888888")),
+                              "dash": bool(e.get("dash", True)), "w": float(e.get("w", 1.6))}
+                             for e in f["extras"]] if f.get("extras") else None
             frame_array.append(rec)
         return frame_dates, frame_array
 
@@ -951,9 +955,9 @@ class StatChart:
             logo_html = (
                 f'<img id="signum-logo" '
                 f'src="data:image/svg+xml;base64,{_LOGO_B64}" '
-                f'width="30" height="30" alt="Signum" '
+                f'width="18" height="18" alt="Signum" '
                 f'style="position:fixed;right:12px;bottom:6px;'
-                f'opacity:0.7;pointer-events:none;{logo_invert}">'
+                f'opacity:0.4;pointer-events:none;{logo_invert}">'
             )
 
         # ── Date scrubber — styled to match Chart's MA/threshold sliders
@@ -969,6 +973,9 @@ class StatChart:
             # threshold/MA sliders use (e.g. ft #00847b green), pulled from
             # THEMES, not approximated.
             accent = self._theme.get("candlestick", {}).get("upColor", "#26a69a")
+            if self._theme_name.startswith("notion"):          # notion up-colour is ~black on a dark ground -> use the ink colour
+                accent = (self._theme.get("line_colors") or [accent])[0]
+            ring = "#ffffff" if dark else "#000000"
             lbl_c = "rgba(255,255,255,0.88)" if dark else "rgba(0,0,0,0.78)"
             cnt_c = "rgba(255,255,255,0.48)" if dark else "rgba(0,0,0,0.42)"
             mono = "'SF Mono','Consolas',monospace"
@@ -985,9 +992,9 @@ class StatChart:
                 f'<span id="sl-label" style="color:{lbl_c};font:11px/1 {mono}">'
                 f'{_html.escape(sl["label"])}</span>'
                 f'<input id="sl-range" type="range" min="0" max="{ndates - 1}" step="1" '
-                f'value="{init_i}" style="width:240px;cursor:pointer;accent-color:{accent}">'
+                f'value="{init_i}" style="width:min(60vw,760px);cursor:pointer;accent-color:{accent}">'
                 f'<span id="sl-date" style="color:{accent};font:11px/1 {mono};'
-                f'min-width:80px">{cur_txt}</span>'
+                f'min-width:120px">{cur_txt}</span>'
                 f'{base_html}'
                 f'</div>'
             )
@@ -997,6 +1004,8 @@ class StatChart:
                 ",init:" + str(init_i) + "}"
             )
 
+        accent_css = accent if self._slider else "#888"
+        ring_css = ring if self._slider else "#fff"
         # Height accounting: title ≈ 40px, slider ≈ 36px
         top_px = (40 if self._title else 0) + (36 if self._slider else 0)
         grid_h = f"calc(100vh - {top_px}px)"
@@ -1007,10 +1016,13 @@ class StatChart:
 <style>
 *{{margin:0;padding:0;box-sizing:border-box}}
 body{{{bg_css}font-family:{font};font-style:{font_style};overflow:hidden;position:relative;border-radius:12px}}
-#grid{{display:grid;grid-template-columns:repeat({cols},1fr);
+#grid{{display:grid;grid-template-columns:repeat({cols},1fr);grid-auto-rows:1fr;
   gap:10px;padding:4px 16px 10px 16px;width:{grid_w};height:{grid_h}}}
 .cell{{position:relative;width:100%;height:100%;min-height:0}}
 canvas{{display:block}}
+#sl-range{{-webkit-appearance:none;appearance:none;height:4px;border-radius:2px;background:rgba(128,128,128,.45);outline:none}}
+#sl-range::-webkit-slider-thumb{{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:{accent_css};border:2px solid {ring_css};box-shadow:0 0 0 1px rgba(128,128,128,.6)}}
+#sl-range::-moz-range-thumb{{width:12px;height:12px;border-radius:50%;background:{accent_css};border:2px solid {ring_css}}}
 </style></head><body>
 {bg_svg}{title_html}{slider_html}
 <div id="grid"></div>
@@ -1080,6 +1092,7 @@ const TT_BG="{("rgba(30,30,30,0.92)" if dark else "rgba(255,255,255,0.94)")}";
 const TT_FG="{("rgba(255,255,255,0.9)" if dark else "rgba(0,0,0,0.8)")}";
 const TT_BD="{("rgba(255,255,255,0.15)" if dark else "rgba(0,0,0,0.12)")}";
 const CH_C="{cross_color}";
+const BG_C="{bg}";
 
 /* ── render each panel ─────────────────────────────────── */
 P.forEach(function(p){{
@@ -1237,11 +1250,25 @@ P.forEach(function(p){{
         if(lo!=null&&lo<_yMin)_yMin=lo;if(hi!=null&&hi>_yMax)_yMax=hi;
       }}}}}}
       const xP=(_xMax-_xMin)*0.05||1,yP=(_yMax-_yMin)*0.05||1;
-      _xMin-=xP;_xMax+=xP;_yMin-=yP;_yMax+=yP;
+      const _x0=_xMin;_xMin-=xP;_xMax+=xP;_yMin-=yP;_yMax+=yP;
+      if(_x0>=0&&_xMin<0)_xMin=0;        /* all-positive x (e.g. maturity): never pad the axis into negatives */
       if(VIEW){{_xMin=VIEW.x0;_xMax=VIEW.x1;_yMin=VIEW.y0;_yMax=VIEW.y1;}}
 
       const CB=p.colorbar;
-      _pad={{top:30,right:CB?72:14,bottom:34,left:52}};
+      /* legend band: entries wrap into rows ABOVE the plot, never over the data */
+      const _lgItems=[];
+      if(p.legend)for(const it of p.legend)_lgItems.push({{k:"pt",it:it,t:it.label}});
+      if(p.curves)for(const c of p.curves)if(c.name)_lgItems.push({{k:"ln",it:c,t:c.name}});
+      ctx.save();ctx.font="10px "+FONT;
+      const _lgMaxW=_W-52-(CB?72:14)-8;let _lgRow=0,_lgX=0;
+      for(const e of _lgItems){{
+        e.w=(e.k==="ln"?20:16)+ctx.measureText(e.t).width+14;
+        if(_lgX>0&&_lgX+e.w>_lgMaxW){{_lgRow++;_lgX=0;}}
+        e.row=_lgRow;e.x=_lgX;_lgX+=e.w;
+      }}
+      ctx.restore();
+      const _lgH=_lgItems.length?(_lgRow+1)*16+4:0;
+      _pad={{top:30+_lgH,right:CB?72:14,bottom:34,left:52}};
       _pW=_W-_pad.left-_pad.right;_pH=_H-_pad.top-_pad.bottom;
 
       /* grid */
@@ -1310,28 +1337,19 @@ P.forEach(function(p){{
           ctx.translate(bx+bw+40,by+bh/2);ctx.rotate(-Math.PI/2);ctx.fillText(CB.title,0,0);ctx.restore();}}
       }}
 
-      /* symbol legend (top-left) */
-      if(p.legend&&p.legend.length){{
+      /* legend: wrapped rows in the band between title and plot (layout from _lgItems) */
+      if(_lgItems.length){{
         ctx.save();ctx.font="10px "+FONT;ctx.textBaseline="middle";ctx.textAlign="left";
-        let lx=_pad.left+8;const ly=_pad.top+12;
-        for(const it of p.legend){{
-          drawPoint(ctx,lx+5,ly,4.5,it.symbol,it.color||TC,null);
-          ctx.fillStyle=TC;ctx.fillText(it.label,lx+16,ly);
-          lx+=16+ctx.measureText(it.label).width+16;
-        }}
-        ctx.restore();
-      }}
-
-      /* curve legend (line swatches, row below the symbol legend) */
-      if(p.curves&&p.curves.some(function(c){{return c.name;}})){{
-        ctx.save();ctx.font="10px "+FONT;ctx.textBaseline="middle";ctx.textAlign="left";
-        let lx=_pad.left+8;const ly=_pad.top+((p.legend&&p.legend.length)?28:12);
-        for(const cv of p.curves){{
-          if(!cv.name)continue;
-          ctx.strokeStyle=cv.color;ctx.lineWidth=2.4;if(cv.dash)ctx.setLineDash([6,4]);
-          ctx.beginPath();ctx.moveTo(lx,ly);ctx.lineTo(lx+16,ly);ctx.stroke();ctx.setLineDash([]);
-          ctx.fillStyle=TC;ctx.fillText(cv.name,lx+20,ly);
-          lx+=20+ctx.measureText(cv.name).width+14;
+        for(const e of _lgItems){{
+          const lx=_pad.left+e.x,ly=30+e.row*16+8;
+          if(e.k==="pt"){{
+            drawPoint(ctx,lx+5,ly,4.5,e.it.symbol,e.it.color||TC,null);
+            ctx.fillStyle=TC;ctx.fillText(e.t,lx+16,ly);
+          }}else{{
+            ctx.strokeStyle=e.it.color;ctx.lineWidth=2.4;if(e.it.dash)ctx.setLineDash([6,4]);
+            ctx.beginPath();ctx.moveTo(lx,ly);ctx.lineTo(lx+16,ly);ctx.stroke();ctx.setLineDash([]);
+            ctx.fillStyle=TC;ctx.fillText(e.t,lx+20,ly);
+          }}
         }}
         ctx.restore();
       }}
@@ -1464,14 +1482,15 @@ P.forEach(function(p){{
       const PLAB = fr?fr.plabels:p.plabels;
       const PCOL = fr?fr.pcolors:p.pcolors;
       const PSZ  = fr?fr.psizes:p.psizes;
-      const EXTRAS = p.extras;   /* extra reference lines: y/name/color */
+      const EXTRAS = (fr&&fr.extras)?fr.extras:p.extras;   /* extra reference lines: y/name/color(/dash/w) */
+      const TTL = (fr&&fr.title)?fr.title:p.name;
       const baseM=(p.frames&&p.base_idx!=null)?p.frames[p.base_idx].mean:null;
-      p._cur={{x:GX,mean:mean,lower:lower,upper:upper,px:PX,py:PY,plabels:PLAB}};
+      p._cur={{x:GX,mean:mean,lower:lower,upper:upper,px:PX,py:PY,plabels:PLAB,prior:prior,extras:EXTRAS,ttl:TTL}};
 
       _xMin=Infinity;_xMax=-Infinity;_yMin=Infinity;_yMax=-Infinity;
       for(let i=0;i<GX.length;i++){{if(GX[i]<_xMin)_xMin=GX[i];if(GX[i]>_xMax)_xMax=GX[i];}}
       function ext(a){{if(!a)return;for(let i=0;i<a.length;i++){{const v=a[i];if(v==null)continue;if(v<_yMin)_yMin=v;if(v>_yMax)_yMax=v;}}}}
-      ext(mean);ext(lower);ext(upper);ext(prior);ext(baseM);ext(PY);
+      ext(mean);ext(lower);ext(upper);ext(prior);ext(baseM);ext(PY);if(EXTRAS)for(const e of EXTRAS)ext(e.y);
       if(PX){{for(let i=0;i<PX.length;i++){{if(PX[i]<_xMin)_xMin=PX[i];if(PX[i]>_xMax)_xMax=PX[i];}}}}
       if(!isFinite(_yMin)){{_yMin=0;_yMax=1;}}
       const yP=(_yMax-_yMin)*0.10||1,xP=(_xMax-_xMin)*0.03||0.5;
@@ -1479,7 +1498,20 @@ P.forEach(function(p){{
       if(XLINK.x){{_xMin=XLINK.x[0];_xMax=XLINK.x[1];}}
       if(VIEW){{_yMin=VIEW.y0;_yMax=VIEW.y1;}}
 
-      _pad={{top:32,right:16,bottom:40,left:56}};
+      /* legend band: rows wrap ABOVE the plot, never over the curves */
+      const _cItems=[
+          mean?{{c:p.color,t:p.mean_name}}:null,
+          (lower&&upper)?{{c:p.band_color,t:p.band_label,box:true}}:null,
+          prior?{{c:p.prior_color||RC,t:p.prior_name,dash:true}}:null,
+          baseM?{{c:RC,t:p.base_name,dash:true}}:null,
+          ...(EXTRAS?EXTRAS.map(e=>({{c:e.color,t:e.name,dash:e.dash!==false}})):[]),
+          ...((p.plegend&&PX&&PY)?p.plegend.map(e=>({{c:e.c,t:e.t,dot:true}})):((PX&&PY)?[{{c:p.point_color,t:p.point_name,dot:true}}]:[])),
+        ].filter(Boolean);
+      ctx.save();ctx.font="10px "+FONT;
+      const _cMaxW=_W-56-16-8;let _cRow=0,_cX=0;
+      for(const it of _cItems){{it.w=21+ctx.measureText(it.t).width+18;if(_cX>0&&_cX+it.w>_cMaxW){{_cRow++;_cX=0;}}it.row=_cRow;it.x=_cX;_cX+=it.w;}}
+      ctx.restore();
+      _pad={{top:32+(_cItems.length?(_cRow+1)*16+2:0),right:16,bottom:40,left:56}};
       _pW=_W-_pad.left-_pad.right;_pH=_H-_pad.top-_pad.bottom;
 
       /* grid + labels */
@@ -1519,14 +1551,15 @@ P.forEach(function(p){{
       /* second curve / prior */
       if(prior){{ctx.strokeStyle=p.prior_color||RC;ctx.lineWidth=1.6;pline(prior,[7,4]);}}
       /* extra reference lines */
-      if(EXTRAS){{for(const e of EXTRAS){{if(!e.y)continue;ctx.strokeStyle=e.color;ctx.lineWidth=1.6;pline(e.y,[4,3]);}}}}
+      if(EXTRAS){{for(const e of EXTRAS){{if(!e.y)continue;ctx.strokeStyle=e.color;ctx.lineWidth=e.w||1.6;ctx.lineJoin="round";pline(e.y,e.dash===false?null:[4,3]);}}}}
       /* fitted mean */
       if(mean){{ctx.strokeStyle=p.color;ctx.lineWidth=2.6;ctx.lineJoin="round";ctx.lineCap="round";pline(mean,null);}}
       /* observed points (per-point colour when pcolors given, e.g. by instrument type) */
       if(PX&&PY){{
         for(let i=0;i<PX.length;i++){{if(PY[i]==null)continue;
           ctx.fillStyle=(PCOL&&PCOL[i])?PCOL[i]:p.point_color;
-          ctx.beginPath();ctx.arc(sx(PX[i]),sy(PY[i]),(PSZ&&PSZ[i]!=null?PSZ[i]:3.2),0,Math.PI*2);ctx.fill();}}}}
+          ctx.beginPath();ctx.arc(sx(PX[i]),sy(PY[i]),(PSZ&&PSZ[i]!=null?PSZ[i]:4.6),0,Math.PI*2);ctx.fill();
+          ctx.strokeStyle=TC;ctx.lineWidth=1.3;ctx.stroke();}}}}
 
       /* trade markers — N LONG (green ^) / SHORT (red v) per frame, each with a drop-line to the curve */
       if(fr&&fr.trade){{
@@ -1568,35 +1601,23 @@ P.forEach(function(p){{
       if(p.x_label){{ctx.textAlign="center";ctx.textBaseline="bottom";ctx.fillText(p.x_label,_pad.left+_pW/2,_H-4);}}
       if(p.y_label){{ctx.save();ctx.translate(13,_pad.top+_pH/2);ctx.rotate(-Math.PI/2);ctx.textAlign="center";ctx.textBaseline="top";ctx.fillText(p.y_label,0,0);ctx.restore();}}
 
-      /* legend (top-left, below title) */
-      (function(){{
-        const ptItems=(p.plegend&&PX&&PY)?p.plegend.map(e=>({{c:e.c,t:e.t,dot:true}}))
-                     :((PX&&PY)?[{{c:p.point_color,t:p.point_name,dot:true}}]:[]);
-        const items=[
-          mean?{{c:p.color,t:p.mean_name}}:null,
-          (lower&&upper)?{{c:p.band_color,t:p.band_label,box:true}}:null,
-          prior?{{c:p.prior_color||RC,t:p.prior_name,dash:true}}:null,
-          baseM?{{c:RC,t:p.base_name,dash:true}}:null,
-          ...(EXTRAS?EXTRAS.map(e=>({{c:e.color,t:e.name,dash:true}})):[]),
-          ...ptItems,
-        ].filter(Boolean);
-        if(!items.length)return;
+      /* legend (curve panel: wrapped rows between title and plot) */
+      if(_cItems.length){{
         ctx.save();ctx.font="10px "+FONT;ctx.textBaseline="middle";ctx.textAlign="left";
-        let lx=_pad.left+8;const ly=_pad.top+12;
-        for(const it of items){{
+        for(const it of _cItems){{
+          const lx=_pad.left+it.x,ly=32+it.row*16+6;
           ctx.strokeStyle=it.c;ctx.fillStyle=it.c;ctx.lineWidth=2.4;
-          if(it.box){{ctx.globalAlpha=1;ctx.fillRect(lx,ly-4,14,8);}}
+          if(it.box){{ctx.fillRect(lx,ly-4,14,8);}}
           else if(it.dot){{ctx.beginPath();ctx.arc(lx+7,ly,3,0,Math.PI*2);ctx.fill();}}
           else{{ctx.save();if(it.dash)ctx.setLineDash([5,3]);ctx.beginPath();ctx.moveTo(lx,ly);ctx.lineTo(lx+15,ly);ctx.stroke();ctx.restore();}}
           ctx.fillStyle=TC;ctx.fillText(it.t,lx+21,ly);
-          lx+=21+ctx.measureText(it.t).width+18;
         }}
         ctx.restore();
-      }})();
+      }}
 
       /* title */
       ctx.fillStyle=TC;ctx.font="bold 12px "+FONT;ctx.textAlign="center";ctx.textBaseline="top";
-      ctx.fillText(p.name,_W/2,6);
+      ctx.fillText(TTL,_W/2,6);
     }}
 
     /* ── spread (active − base, per x, vs zero line) ─────── */
@@ -1702,7 +1723,23 @@ P.forEach(function(p){{
         const d=dx*dx+dy*dy;
         if(d<bd){{bd=d;best=i;}}
       }}
-      if(best<0||Math.sqrt(bd)>34){{tip.style.display="none";return;}}
+      if(best<0||Math.sqrt(bd)>34){{
+        /* no dot nearby: snap to the nearest CURVE vertex (curves are dense, so this reads as "select a point on the curve") */
+        let cb=null,cd=Infinity;
+        if(p.curves)for(const c of p.curves){{for(let i=0;i<c.x.length;i++){{if(c.y[i]==null)continue;const dx=sx(c.x[i])-mx,dy=sy(c.y[i])-my,d=dx*dx+dy*dy;if(d<cd){{cd=d;cb={{c:c,i:i}};}}}}}}
+        if(!cb||Math.sqrt(cd)>16){{tip.style.display="none";return;}}
+        const cx=sx(cb.c.x[cb.i]),cy=sy(cb.c.y[cb.i]);
+        oc.clearRect(0,0,_W,_H);
+        oc.save();oc.strokeStyle=CH_C;oc.lineWidth=1;oc.setLineDash([4,3]);
+        oc.beginPath();oc.moveTo(cx,_pad.top);oc.lineTo(cx,_pad.top+_pH);oc.stroke();oc.beginPath();oc.moveTo(_pad.left,cy);oc.lineTo(_W-_pad.right,cy);oc.stroke();oc.restore();
+        oc.save();oc.fillStyle=cb.c.color;oc.strokeStyle=BG_C;oc.lineWidth=1.5;oc.beginPath();oc.arc(cx,cy,5.5,0,Math.PI*2);oc.fill();oc.stroke();oc.restore();
+        let hc="<b style='color:"+cb.c.color+"'>"+(cb.c.name||"curve")+"</b><br><b>"+(p.x_label||"x")+":</b> "+fmt(cb.c.x[cb.i])+"<br><b>"+(p.y_label||"y")+":</b> "+fmt(cb.c.y[cb.i]);
+        if(cb.c.lower&&cb.c.upper&&cb.c.lower[cb.i]!=null)hc+="<br><span style='color:"+SC+"'>band</span> "+fmt(cb.c.lower[cb.i])+" – "+fmt(cb.c.upper[cb.i]);
+        tip.innerHTML=hc;
+        tip.style.display="block";let tx=mx+14,ty=my-10;const tw=tip.offsetWidth,th=tip.offsetHeight;
+        if(tx+tw>_W-4)tx=mx-tw-10;if(ty<_pad.top)ty=_pad.top+4;if(ty+th>_pad.top+_pH)ty=_pad.top+_pH-th-4;
+        tip.style.left=tx+"px";tip.style.top=ty+"px";return;
+      }}
       const px=sx(X[best]),py=sy(Y[best]);
       const r=p.sizes?p.sizes[best]:p.size;
       const col=p.pcolors?p.pcolors[best]:p.color;
@@ -1777,10 +1814,20 @@ P.forEach(function(p){{
         tip.innerHTML=h;
       }}else{{
         let gi=0,gd=Infinity;for(let i=0;i<GX.length;i++){{const dd=Math.abs(sx(GX[i])-mx);if(dd<gd){{gd=dd;gi=i;}}}}
+        const gx=sx(GX[gi]);
+        oc.clearRect(0,0,_W,_H);                                             /* snap the crosshair to the grid x */
+        oc.save();oc.strokeStyle=CH_C;oc.lineWidth=1;oc.setLineDash([4,3]);oc.beginPath();oc.moveTo(gx,_pad.top);oc.lineTo(gx,_pad.top+_pH);oc.stroke();oc.restore();
         let h="<b>"+XL+":</b> "+fmt(GX[gi]);
-        if(cu.mean&&cu.mean[gi]!=null)h+="<br><b>"+(p.mean_name||"fit")+":</b> "+fmt(cu.mean[gi]);
-        if(cu.lower&&cu.upper&&cu.lower[gi]!=null)h+="<br><b>band:</b> "+fmt(cu.lower[gi])+" – "+fmt(cu.upper[gi]);
-        if(cu.mean&&cu.mean[gi]!=null){{oc.save();oc.fillStyle=p.color;oc.beginPath();oc.arc(sx(GX[gi]),sy(cu.mean[gi]),4,0,Math.PI*2);oc.fill();oc.restore();}}
+        const rows=[];
+        if(cu.mean&&cu.mean[gi]!=null)rows.push({{n:(p.mean_name||"fit"),c:p.color,v:cu.mean[gi]}});
+        if(cu.prior&&cu.prior[gi]!=null)rows.push({{n:p.prior_name||"prior",c:p.prior_color||RC,v:cu.prior[gi]}});
+        if(cu.extras)for(const e of cu.extras)if(e.y&&e.y[gi]!=null)rows.push({{n:e.name,c:e.color,v:e.y[gi]}});
+        let nearest=-1,nd=Infinity;rows.forEach(function(r,i){{const d=Math.abs(sy(r.v)-my);if(d<nd){{nd=d;nearest=i;}}}});
+        rows.forEach(function(r,i){{
+          oc.save();oc.fillStyle=r.c;oc.strokeStyle=BG_C;oc.lineWidth=1.5;oc.beginPath();oc.arc(gx,sy(r.v),i===nearest?5.5:3.6,0,Math.PI*2);oc.fill();oc.stroke();oc.restore();
+          h+="<br><span style='color:"+r.c+"'>&#9632;</span> "+(i===nearest?"<b>"+r.n+": "+fmt(r.v)+"</b>":r.n+": "+fmt(r.v));
+        }});
+        if(cu.lower&&cu.upper&&cu.lower[gi]!=null)h+="<br><span style='color:"+SC+"'>band</span> "+fmt(cu.lower[gi])+" – "+fmt(cu.upper[gi]);
         tip.innerHTML=h;
       }}
     }}

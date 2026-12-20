@@ -181,6 +181,13 @@ def _extend_palette(n: int, base: tuple) -> tuple:
     return tuple(chosen)
 
 
+def _mix_hex(a: str, b: str, t: float) -> str:
+    """Linear blend of two ``#rrggbb`` colours: t=0 -> a, t=1 -> b."""
+    ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(ca, cb))
+
+
 def _alloc_colors(n: int, base: List[str]) -> List[str]:
     """Return ``n`` colours from ``base``, extended so none of them repeat.
 
@@ -338,6 +345,7 @@ class Chart:
         self._rebase_config: Optional[Dict[str, Any]] = None
         self._fills: List[Dict[str, Any]] = []
         self._readout: Optional[Dict[str, Any]] = None
+        self._anim_config: Optional[Dict[str, Any]] = None
 
     # ── Data Helpers ──────────────────────────────────────────────────────
 
@@ -712,7 +720,9 @@ class Chart:
         dash      : dash pattern of the edge lines in px, e.g. (4, 4); () = solid.
         label_pos : "top" (default) or "bottom" — where the label sits in the chart.
 
-        events : list of dicts, each ``{"start": date, "end": date (optional), "label": str}``.
+        events : list of dicts, each ``{"start": date, "end": date (optional), "label": str, "detail": str (optional)}``.
+                 ``detail`` (multi-line with \\n) is shown in a tooltip while the mouse is on the event's line/band; the same event is
+                 highlighted in every pane of a Dashboard that carries it (matched by start date + detail).
                  If ``end`` is omitted the band is a thin marker at ``start``.
 
         Usage::
@@ -736,7 +746,7 @@ class Chart:
                               "label": ev.get("label", ""), "fill": fill,
                               "line": f"rgba({r},{g},{b},{min(1.0, max(0.55, opacity * 6)):.2f})",
                               "lc": label_color or f"rgba({r},{g},{b},0.95)", "pos": label_pos, "dash": list(dash),
-                              "edges": bool(edges)})
+                              "edges": bool(edges), "detail": ev.get("detail", "")})
             return self
         for ev in events:
             # A dated POINT (no "end") used to be the same four-point ramp as a period with
@@ -1410,6 +1420,51 @@ class Chart:
                              "currency": currency, "unit": "amount", "gap": "P&L"}
         return self
 
+    def animate(
+        self,
+        duration: float = 8.0,
+        tail: float = 0.06,
+        loop: bool = False,
+        autoplay: bool = True,
+        fix_y: bool = True,
+        dot: bool = True,
+        scrubber: bool = False,
+    ) -> "Chart":
+        """Play the chart as a time-lapse: it draws itself left to right.
+
+        Every price series is revealed bar by bar while the time axis keeps its
+        full length, so the picture fills in rather than scrolling.  The older
+        part is drawn as usual; the most recent ``tail`` fraction of the bars
+        is brightened and thickened, and a small pulsing dot marks the newest
+        point.  Play / pause and a scrubber sit in the strip under the plot.
+
+        Parameters
+        ----------
+        duration : seconds for one full pass.
+        tail : fraction of the series (0-1) kept bright behind the leading edge.
+        loop : restart after a short hold at the end.
+        autoplay : start on load; otherwise show the finished chart and wait.
+        fix_y : lock the price scale to each series' full range, so the y axis
+            does not jump while data arrives.  ``False`` lets it autoscale to
+            what has been drawn so far.
+        dot : draw the pulsing head marker on line / area / baseline series.
+        scrubber : also show the full-length progress slider next to the play
+            button (hidden by default - just the button remains).
+
+        Not combined with ``seasonality()``, ``live_from()`` or the rebase
+        control - those own the series data and the animation steps aside.
+        """
+        self._anim_config = {
+            "duration": max(0.5, float(duration)),
+            "tail": min(1.0, max(0.0, float(tail))),
+            "loop": bool(loop),
+            "autoplay": bool(autoplay),
+            "fix_y": bool(fix_y),
+            "dot": bool(dot),
+            "scrubber": bool(scrubber),
+        }
+        return self
+
     def seasonality(
         self,
         df: pd.DataFrame,
@@ -1570,7 +1625,23 @@ class Chart:
 
         season_labels = [str(labels[k]) for k in keys]
         n_seasons = len(keys)
-        pal = _alloc_colors(n_seasons, list(colors) if colors else _ALLOC_PALETTE)
+        if colors:
+            pal = _alloc_colors(n_seasons, list(colors))
+        else:
+            # One hue, not twelve: seasons are ordered in time, so the ramp is
+            # too - old years sink toward the background, recent ones come up
+            # to full ink.  The latest season and the mean carry the accents.
+            is_dark_t = self._theme_name in DARK_THEMES
+            bg = (self._theme.get("chart", {}).get("layout", {})
+                  .get("background", {}).get("color", ""))
+            if not (isinstance(bg, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", bg)):
+                bg = "#161618" if is_dark_t else "#ffffff"
+            ink = "#d8d8d4" if is_dark_t else "#2a2a28"
+            pal = [_mix_hex(bg, ink, 0.30 + 0.55 * (i / max(1, n_seasons - 1)))
+                   for i in range(n_seasons)]
+            if highlight_last and n_seasons > 1:
+                lc = self._theme.get("line_colors") or _ALLOC_PALETTE
+                pal[-1] = lc[1] if len(lc) > 1 else lc[0]
 
         # The right-axis badges are off: eleven "year value" tags stacked down
         # the price scale hide the lines they label, and a colour key does the
@@ -2714,15 +2785,54 @@ class Chart:
     _EVENTS_JS = r"""
         (function(){
           const EV = __EV__;
-          const P = { _c: null, _r: null,
-            attached(p){ this._c = p.chart; this._r = p.requestUpdate; },
-            detached(){ this._c = null; }, updateAllViews(){}, paneViews(){ return [this._v, this._t]; } };
+          for (const e of EV) e.k = e.s + '|' + (e.detail || e.label || '');
+          const G = (window.__sgEv = window.__sgEv || { hov: null, ps: [], tip: null });
+          const P = { _c: null, _r: null, _el: null,
+            attached(p){ this._c = p.chart; this._r = p.requestUpdate; G.ps.push(this);
+              const el = p.chart.chartElement(); this._el = el;
+              const hit = function(ev){
+                const r = el.getBoundingClientRect(), x = ev.clientX - r.left, ts = p.chart.timeScale();
+                let best = null, bd = 1e9;
+                for (const e of EV){ if (!e.detail) continue;
+                  const x0 = ts.timeToCoordinate(e.s); if (x0 === null) continue;
+                  if (!e.e){ const d = Math.abs(x - x0); if (d <= 5 && d < bd){ best = e; bd = d; } }
+                  else { const x1 = ts.timeToCoordinate(e.e); if (x1 !== null && x >= x0 && x <= x1 && bd > 4.5){ best = e; bd = 4.5; } }
+                }
+                return best;
+              };
+              el.addEventListener('mousemove', function(ev){
+                const e = hit(ev), k = e ? e.k : null;
+                if (!G.tip){ const t = document.createElement('div');
+                  t.style.cssText = 'position:fixed;z-index:99999;pointer-events:none;display:none;max-width:320px;white-space:pre-line;' +
+                    'font:11.5px/1.45 Manrope,-apple-system,Segoe UI,sans-serif;padding:7px 10px;border-radius:7px;' +
+                    'background:rgba(22,25,32,.95);color:#eef0f4;box-shadow:0 4px 14px rgba(0,0,0,.25)';
+                  document.body.appendChild(t); G.tip = t; }
+                if (e){ G.tip.textContent = e.detail; G.tip.style.display = 'block';
+                  const w = G.tip.offsetWidth; G.tip.style.left = Math.min(ev.clientX + 14, window.innerWidth - w - 8) + 'px';
+                  G.tip.style.top = (ev.clientY + 14) + 'px'; el.style.cursor = 'pointer'; }
+                else { G.tip.style.display = 'none'; el.style.cursor = ''; }
+                if (k !== G.hov){ G.hov = k; for (const q of G.ps) if (q._r) q._r(); }
+              });
+              el.addEventListener('mouseleave', function(){
+                if (G.tip) G.tip.style.display = 'none';
+                if (G.hov !== null){ G.hov = null; for (const q of G.ps) if (q._r) q._r(); } });
+            },
+            detached(){ this._c = null; const i = G.ps.indexOf(this); if (i >= 0) G.ps.splice(i, 1); },
+            updateAllViews(){}, paneViews(){ return [this._v, this._t]; } };
           // live_from(): drawn ABOVE the series, so the live tail is visibly covered, not just tinted behind the candles
           P._t = { zOrder(){ return 'top'; }, renderer(){ return { draw(target){
             target.useMediaCoordinateSpace(function(scope){
               if (!P._c) return;
               const ctx = scope.context, H = scope.mediaSize.height, W = scope.mediaSize.width, ts = P._c.timeScale();
-              for (const e of EV){ if (!e.open) continue;
+              for (const e of EV){
+                if (G.hov && e.k === G.hov){                                   // hovered event: solid line (+ band), above the series
+                  const a = ts.timeToCoordinate(e.s); if (a === null) continue;
+                  const b = e.e ? ts.timeToCoordinate(e.e) : null;
+                  if (b !== null){ ctx.fillStyle = e.fill; ctx.fillRect(a, 0, Math.max(1, b - a), H); }
+                  ctx.save(); ctx.lineWidth = 2; ctx.strokeStyle = e.lc; ctx.beginPath();
+                  ctx.moveTo(a + 0.5, 0); ctx.lineTo(a + 0.5, H); ctx.stroke(); ctx.restore();
+                }
+                if (!e.open) continue;
                 const x0 = ts.timeToCoordinate(e.s); if (x0 === null) continue;
                 ctx.fillStyle = e.fill; ctx.fillRect(x0, 0, Math.max(1, W - x0), H); }
             });
@@ -3129,6 +3239,162 @@ class Chart:
             .replace("__SERIES__", ",".join(f"s{i}" for i in cfg["targets"]))
         )
         return html, js, extra
+
+    _ANIM_JS = r"""
+    (function(){
+      var C = __CFG__, S = [__VARS__];
+      var el = document.getElementById('fc');
+      var st = document.createElement('style');
+      st.textContent = '@keyframes sgpulse{0%{transform:translate(-50%,-50%) scale(1);opacity:.55}100%{transform:translate(-50%,-50%) scale(3.4);opacity:0}}';
+      document.head.appendChild(st);
+      function mixW(hex, t){            // brighten toward white (dark) / black (light)
+        if(!/^#[0-9a-f]{6}$/i.test(hex)) return hex;
+        var tgt = C.dark ? 255 : 0, o = '#';
+        for(var i=1;i<7;i+=2){ var v = parseInt(hex.substr(i,2),16); o += ('0'+Math.round(v+(tgt-v)*t).toString(16)).slice(-2); }
+        return o;
+      }
+      var times = {}, T = [];
+      var L = S.map(function(s, i){
+        var m = C.series[i], d = s.data().filter(function(x){return x.time!==undefined;});
+        d.forEach(function(x){ var k=JSON.stringify(x.time); if(!times[k]){times[k]=1; T.push(x.time);} });
+        var o = {s:s, d:d, m:m, ws:d.map(function(x){return {time:x.time};}), tail:null, dot:null, shown:-1};
+        if(m.fix_y){
+          var lo=Infinity, hi=-Infinity;
+          d.forEach(function(x){
+            var a = x.value!==undefined?x.value:x.low, b = x.value!==undefined?x.value:x.high;
+            if(a<lo)lo=a; if(b>hi)hi=b; if(x.open!==undefined){ if(x.open<lo)lo=x.open; if(x.open>hi)hi=x.open; }
+          });
+          if(isFinite(lo)&&isFinite(hi)){
+            var pad=(hi-lo)*0.04||1;
+            s.applyOptions({autoscaleInfoProvider:function(){ return {priceRange:{minValue:lo-pad,maxValue:hi+pad}}; }});
+          }
+        }
+        if(m.tail){
+          var col = mixW(m.color, 0.45);
+          o.tail = chart.addSeries(LightweightCharts.LineSeries, {
+            color: col, lineWidth: m.width+1, priceScaleId: m.scale,
+            priceLineVisible:false, lastValueVisible:false, crosshairMarkerVisible:false });
+          // sit exactly on the main series' scale
+        }
+        if(m.dot){
+          var w = document.createElement('div');
+          w.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;pointer-events:none;z-index:4;display:none';
+          w.innerHTML = '<i style="position:absolute;left:0;top:0;width:18px;height:18px;border-radius:50%;'
+            + 'border:1.5px solid '+mixW(m.color,0.3)+';transform:translate(-50%,-50%);animation:sgpulse 1.3s ease-out infinite"></i>'
+            + '<i style="position:absolute;left:0;top:0;width:7px;height:7px;border-radius:50%;background:'+mixW(m.color,0.55)
+            + ';box-shadow:0 0 8px '+m.color+';transform:translate(-50%,-50%)"></i>';
+          el.appendChild(w); o.dot = w;
+        }
+        return o;
+      });
+      T.sort(function(a,b){ return a<b?-1:a>b?1:0; });
+      var N = T.length;
+      function upto(d, t){ var lo=0, hi=d.length; while(lo<hi){ var mid=(lo+hi)>>1; if(d[mid].time<=t) lo=mid+1; else hi=mid; } return lo; }
+      var ctl = document.getElementById('an-pp'), sc = document.getElementById('an-sc');
+      var p = C.autoplay ? 0 : 1, playing = C.autoplay, last = 0, hold = 0;
+      function draw(){
+        var ci = Math.max(1, Math.min(N-1, Math.round(p*(N-1)))), t = T[ci], done = p>=1;
+        L.forEach(function(o){
+          var k = done ? o.d.length : upto(o.d, t);
+          var key = done ? -2 : k;
+          if(key !== o.shown){
+            o.shown = key;
+            o.s.setData(o.d.slice(0,k).concat(o.ws.slice(k)));
+            if(o.tail){
+              var tn = Math.max(2, Math.round(C.tail*o.d.length)), a = Math.max(0,k-tn);
+              o.tail.setData(done ? [] : o.d.slice(a,k).filter(function(x){return x.value!==undefined;})
+                                          .concat(o.ws.slice(k)));
+            }
+          }
+          if(o.dot){
+            var pt = o.d[k-1];
+            if(done || !pt || pt.value===undefined) o.dot.style.display='none';
+            else {
+              var x = chart.timeScale().timeToCoordinate(pt.time), y = o.s.priceToCoordinate(pt.value);
+              if(x==null||y==null) o.dot.style.display='none';
+              else { o.dot.style.display='block'; o.dot.style.transform='translate('+x+'px,'+y+'px)'; }
+            }
+          }
+        });
+        try{ chart.timeScale().setVisibleLogicalRange({from:-0.5,to:N-0.5}); }catch(e){}
+        if(sc) sc.value = Math.round(p*1000);
+      }
+      function setPlaying(v){
+        playing = v; last = 0;
+        if(ctl) ctl.innerHTML = v ? '&#10074;&#10074;' : (p>=1 ? '&#8635;' : '&#9654;');
+      }
+      if(ctl) ctl.onclick = function(){ if(!playing && p>=1){ p=0; } setPlaying(!playing); draw(); };
+      if(sc) sc.oninput = function(){ p = sc.value/1000; setPlaying(false); draw(); };
+      function tick(ts){
+        if(playing){
+          if(!last) last = ts;
+          var dt = ts-last; last = ts;
+          if(hold>0){ hold -= dt; if(hold<=0){ p=0; draw(); } }
+          else {
+            p = Math.min(1, p + dt/1000/C.duration); draw();
+            if(p>=1){ if(C.loop) hold=1500; else setPlaying(false); }
+          }
+        }
+        requestAnimationFrame(tick);
+      }
+      draw(); setPlaying(playing);
+      requestAnimationFrame(tick);
+    })();
+    """
+
+    def _build_animation(self, is_dark: bool):
+        """Return (html, js) for the time-lapse controls (``Chart.animate``)."""
+        cfg = self._anim_config
+        if not cfg or self._seasonality_config or self._rebase_config \
+                or self.__dict__.get("_live_hide"):
+            return "", ""
+        kinds = {"LineSeries", "AreaSeries", "BaselineSeries",
+                 "CandlestickSeries", "BarSeries", "HistogramSeries"}
+        ink = "#d8d8d4" if is_dark else "#2a2a28"
+        vars_, meta = [], []
+        for i, sr in enumerate(self._series):
+            o = sr.get("options", {})
+            if sr.get("type") not in kinds or not sr.get("data") \
+                    or str(o.get("priceScaleId", "")).startswith("_"):
+                continue
+            line_like = sr["type"] in ("LineSeries", "AreaSeries", "BaselineSeries")
+            col = o.get("color") or o.get("lineColor") or o.get("topLineColor") or ink
+            pinned = "pin" in sr.get("price_scale", {})
+            vars_.append(f"s{i}")
+            meta.append({
+                "color": col, "width": int(o.get("lineWidth", 2) or 2),
+                "scale": o.get("priceScaleId", "right"),
+                "fix_y": cfg["fix_y"] and not pinned,
+                "tail": line_like and cfg["tail"] > 0,
+                "dot": line_like and cfg["dot"],
+            })
+        if not vars_:
+            return "", ""
+        # Tail / dot only on the first few lines: a dozen glowing heads is noise.
+        seen = 0
+        for m in meta:
+            if m["dot"] or m["tail"]:
+                seen += 1
+                if seen > 4:
+                    m["dot"] = m["tail"] = False
+        payload = dict(cfg, dark=is_dark, series=meta)
+        js = (self._ANIM_JS.replace("__VARS__", ",".join(vars_))
+              .replace("__CFG__", json.dumps(payload, separators=(",", ":"))))
+        fg = "rgb(255,255,255)" if is_dark else "rgb(0,0,0)"
+        # Same register as the Signum logo: 18px, ~40% opacity, no chrome, in the
+        # opposite bottom corner.  It brightens on hover and nowhere else.
+        html = (
+            f'<div style="position:absolute;left:12px;bottom:4px;z-index:7;display:flex;'
+            f'align-items:center;gap:8px;width:min(300px,55%);height:18px">'
+            f'<button id="an-pp" title="Play / pause" style="background:none;color:{fg};'
+            f'border:none;width:18px;height:18px;cursor:pointer;font:9px sans-serif;'
+            f'line-height:18px;padding:0;opacity:0.4;transition:opacity .15s" '
+            f'onmouseover="this.style.opacity=0.9" onmouseout="this.style.opacity=0.4">&#10074;&#10074;</button>'
+            + (f'<input id="an-sc" type="range" min="0" max="1000" value="0" '
+               f'style="flex:1;height:14px;accent-color:{ink};opacity:0.6">' if cfg["scrubber"] else '')
+            + '</div>'
+        )
+        return html, js
 
     def _build_seasonality(self, is_dark: bool):
         """Return (html, js, extra_height) for the season brush + controls."""
@@ -3944,6 +4210,8 @@ class Chart:
         cone_html, cone_js, cone_extra = self._build_cone(is_dark_bg)
         rebase_html, rebase_js, rebase_extra = self._build_rebase(is_dark_bg)
 
+        anim_html, anim_js = self._build_animation(is_dark_bg)
+
         total_extra = (slider_extra_height + smoothing_extra_height + season_extra
                        + cone_extra + rebase_extra + readout_extra)
         self._slider_extra_height = total_extra
@@ -4013,7 +4281,7 @@ class Chart:
 body{{{bg_css}overflow:hidden;position:relative;border-radius:12px;height:{self._height + 28 + total_extra}px}}
 #fc{{width:{width_css};height:{self._height}px;position:relative;z-index:1}}
 #err{{position:absolute;top:0;left:0;color:red;font-size:11px;z-index:9999;padding:4px;background:rgba(0,0,0,0.9);display:none}}
-#signum-logo{{position:absolute;right:12px;bottom:4px;z-index:5;opacity:0.7;pointer-events:none;{_logo_invert}}}
+#signum-logo{{position:absolute;right:12px;bottom:4px;z-index:5;opacity:0.4;pointer-events:none;{_logo_invert}}}
 </style>
 </head><body>
 {bg_svg}{_glass_open}{season_html}{rebase_html}<div id="fc"></div>
@@ -4025,12 +4293,14 @@ body{{{bg_css}overflow:hidden;position:relative;border-radius:12px;height:{self.
 {slider_html}
 {smoothing_html}
 {cone_html}
-{_glass_close}{'<img id="signum-logo" src="data:image/svg+xml;base64,' + _LOGO_B64 + '" width="30" height="30" alt="Signum">' if self._logo else ''}
+{anim_html}
+{_glass_close}{'<img id="signum-logo" src="data:image/svg+xml;base64,' + _LOGO_B64 + '" width="18" height="18" alt="Signum">' if self._logo else ''}
 <script>
 try {{
     const chart = LightweightCharts.createChart(document.getElementById('fc'), {self._inject_formatter_into_opts(chart_opts, self._get_formatter_js())});
     {series_js}
     {_resize_js}
+    {anim_js}
     {_yscale_js}
     {season_js}
     {cone_js}
