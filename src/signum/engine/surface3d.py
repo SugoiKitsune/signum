@@ -101,7 +101,7 @@ class Surface3D:
     def animate(
         self,
         duration: float = 8.0,
-        tail: float = 0.2,
+        tail: float = 0.0,
         loop: bool = False,
         rotate: bool = False,
         autoplay: bool = True,
@@ -122,7 +122,8 @@ class Surface3D:
         Parameters
         ----------
         duration : seconds for one full sweep.
-        tail : fraction of x (0-1) kept bright behind the leading edge.
+        tail : fraction of x (0-1) kept bright behind the leading edge; 0 (the
+            default) draws one plain surface with just a thin leading-edge line.
         loop : restart after a short hold at the end.
         rotate : slowly orbit the camera while playing (drag to take over).
         autoplay : start on load; otherwise show the finished surface and wait.
@@ -136,7 +137,7 @@ class Surface3D:
         """
         self._anim = {
             "duration": max(0.5, float(duration)),
-            "tail": min(1.0, max(0.02, float(tail))),
+            "tail": min(1.0, max(0.0, float(tail))),
             "loop": bool(loop),
             "rotate": bool(rotate),
             "autoplay": bool(autoplay),
@@ -326,7 +327,7 @@ class Surface3D:
             series.append(s)
 
         opt = {
-            "backgroundColor": bg,
+            "backgroundColor": "rgba(0,0,0,0)" if anim else bg,
             "tooltip": {"formatter": "__TTFMT__"},
             "xAxis3D": axis3d("x", p0["x_label"],
                               [min(q["xr"][0] for q in panels), max(q["xr"][1] for q in panels)] if anim else None),
@@ -368,7 +369,7 @@ class Surface3D:
             opt["series"] = []
             opt["animation"] = False       # tweening every re-mesh is what made the axes shiver
             ink = self._rgba(text, 0.95) or text
-            anim_cfg = dict(anim, tmpl=tmpl, panels=meta, ink=ink,
+            anim_cfg = dict(anim, tmpl=tmpl, panels=meta, ink=ink, bg=bg,
                             names=[p0["x_label"] or "x", p0["y_label"] or "y", p0["z_label"] or "z"])
             anim_js = "var ANIM=" + json.dumps(anim_cfg, separators=(",", ":")) + ";"
             btn = (f"background:none;color:{ink};border:none;width:18px;height:18px;cursor:pointer;"
@@ -419,8 +420,9 @@ class Surface3D:
 <style>
 *{{margin:0;padding:0;box-sizing:border-box}}
 html,body{{width:100%;height:100%;overflow:hidden;background:{bg};font-family:{font};border-radius:12px}}
-#c{{width:100%;height:100%}}
-</style></head><body>{title_html}{logo_html}{controls_html}<div id="c"></div>
+#c,#c0{{position:absolute;left:0;top:0;width:100%;height:100%}}
+#c0{{pointer-events:none}}
+</style></head><body>{title_html}{logo_html}{controls_html}<div id="c0"></div><div id="c"></div>
 <script>
 (function(){{
   var el=document.getElementById('c');
@@ -430,6 +432,7 @@ html,body{{width:100%;height:100%;overflow:hidden;background:{bg};font-family:{f
   }}
   var chart=echarts.init(el,null,{{renderer:'canvas'}});
   var OPT={opt_json};
+  var chart0=null;
   {anim_js}
   if(typeof ANIM==='undefined'){{ chart.setOption(OPT); }}
   else {{
@@ -450,27 +453,25 @@ html,body{{width:100%;height:100%;overflow:hidden;background:{bg};font-family:{f
           if(c===k+1&&part){{ var a=d[k*ny+j]; return [q[0],q[1],(a[2]==null||q[2]==null)?null:a[2]+(q[2]-a[2])*f]; }}
           return [q[0],q[1],null];
         }}
-        var tc=Math.max(2,Math.round(ANIM.tail*nx)), st=Math.max(0,L+1-tc);
+        var hasTail=ANIM.tail>0, tc=Math.max(2,Math.round(ANIM.tail*nx)), st=hasTail?Math.max(0,L+1-tc):L;
         var full=[], tarr=[], barr=[], front=[];
         for(var c=0;c<nx;c++)for(var j=0;j<ny;j++){{
           var q=cell(c,j), hole=[q[0],q[1],null];
           full.push(q);
           barr.push(done||c<=st?q:hole);
-          tarr.push(!done&&c>=st&&c<=L?q:hole);
+          if(hasTail) tarr.push(!done&&c>=st&&c<=L?q:hole);
           if(c===L&&q[2]!=null) front.push(q);
         }}
         var t=ANIM.tmpl[idx];
-        var baseOp=done?pn.op:pn.op*0.6;
+        var baseOp=(done||!hasTail)?pn.op:pn.op*0.6;
         var is=(t.itemStyle||{{}});
         var b=JSON.parse(JSON.stringify(t)); b.id='b'+idx; b.data=barr; b.dataShape=[nx,ny];
         b.itemStyle=Object.assign({{}},is,{{opacity:baseOp}});
         var tl=JSON.parse(JSON.stringify(t)); tl.id='t'+idx; tl.name=pn.name+' (recent)';
         tl.data=tarr; tl.dataShape=[nx,ny]; tl.silent=true;
         tl.itemStyle=Object.assign({{}},is,{{opacity:Math.max(pn.op,0.95)}});
-        out.push(b,tl);
-        out.push({{type:'line3D',id:'g'+idx,name:'glow'+idx,silent:true,data:front,
-                  lineStyle:{{width:7,color:glow,opacity:done?0:0.10}}}});
-        out.push({{type:'line3D',id:'f'+idx,name:'front'+idx,silent:true,data:front,
+        out.push(b); if(hasTail) out.push(tl);
+        out.push({{type:'line3D',id:'f'+idx,name:'front'+idx,silent:true,data:done?[]:front,
                   lineStyle:{{width:2,color:glow,opacity:done?0:0.6}}}});
       }});
       return out;
@@ -479,8 +480,27 @@ html,body{{width:100%;height:100%;overflow:hidden;background:{bg};font-family:{f
     var btn=document.getElementById('pp'), sc=document.getElementById('sc'), cap=document.getElementById('cap');
     OPT.series=seriesFor(p);
     chart.setOption(OPT);
+    // Tick labels are re-laid out by WebGL on every re-mesh and visibly jitter.  So
+    // while playing the axes live in a second, static chart underneath (same
+    // camera, same fixed ranges, never updated) and the animated chart on top
+    // draws the surface only.  Pause / finish swaps back to the real axes so the
+    // chart is fully interactive again.
+    function layer(on){{
+      if(!chart0){{
+        var A=JSON.parse(JSON.stringify(OPT)); A.series=[]; A.backgroundColor=ANIM.bg;
+        delete A.visualMap; delete A.legend; delete A.tooltip;
+        A.grid3D.viewControl=Object.assign({{}},A.grid3D.viewControl,{{rotateSensitivity:0,zoomSensitivity:0,panSensitivity:0}});
+        chart0=echarts.init(document.getElementById('c0'),null,{{renderer:'canvas'}});
+        chart0.setOption(A);
+        window.addEventListener('resize',function(){{chart0.resize();}});
+      }}
+      document.getElementById('c0').style.display=on?'block':'none';
+      var sens=on?0:1;
+      chart.setOption({{grid3D:{{show:!on,viewControl:{{rotateSensitivity:sens,zoomSensitivity:sens,panSensitivity:sens}}}}}});
+    }}
     function spin(on){{
       var sh=!(on&&!ANIM.axis_labels), N=ANIM.names;
+      if(ANIM.axis_labels) layer(on);
       chart.setOption({{xAxis3D:{{name:sh?N[0]:'',axisLabel:{{show:sh}}}},yAxis3D:{{name:sh?N[1]:'',axisLabel:{{show:sh}}}},zAxis3D:{{name:sh?N[2]:'',axisLabel:{{show:sh}}}}}});
       if(cap) cap.style.display=sh?'none':'block';
       chart.setOption({{grid3D:{{temporalSuperSampling:{{enable:!on}},viewControl:{{autoRotate:!!(on&&ANIM.rotate),autoRotateSpeed:4}}}}}}); }}
