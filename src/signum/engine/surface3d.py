@@ -68,7 +68,8 @@ def _nice(lo: float, hi: float):
     if not span > 0:
         return lo, hi + 1.0
     step = 10 ** (math.floor(math.log10(span)) - 1)
-    return math.floor(lo / step) * step, math.ceil(hi / step) * step
+    nd = max(0, 3 - math.floor(math.log10(span)))       # kill float noise (0.7000000000000001)
+    return round(math.floor(lo / step) * step, nd), round(math.ceil(hi / step) * step, nd)
 
 
 class Surface3D:
@@ -106,7 +107,7 @@ class Surface3D:
         autoplay: bool = True,
         fps: int = 30,
         scrubber: bool = False,
-        axis_labels: bool = False,
+        axis_labels: bool = True,
     ) -> "Surface3D":
         """Draw the surface progressively along x, like a time-lapse.
 
@@ -126,10 +127,10 @@ class Surface3D:
         rotate : slowly orbit the camera while playing (drag to take over).
         autoplay : start on load; otherwise show the finished surface and wait.
         fps : cap on redraws per second (re-meshing is the expensive part).
-        axis_labels : keep the tick numbers on the axes while playing.  Off by
-            default: WebGL re-lays the tick labels out on every re-mesh and they
-            visibly jitter, so they are hidden during playback and come back
-            when it pauses or finishes (axis names stay).
+        axis_labels : keep the axis names and tick numbers on screen while
+            playing (default).  WebGL re-lays them out on every re-mesh, so they
+            can jitter slightly; ``False`` hides them during playback (a static
+            caption names the axes) and brings them back on pause / finish.
         scrubber : also show the full-length progress slider next to the play
             button (hidden by default - just the button remains).
         """
